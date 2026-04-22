@@ -75,6 +75,12 @@ option(USE_MNNVL "option for using Multi-Node NVLink transport" OFF)
 option(USE_CXL "option for using CXL protocol" OFF)
 option(USE_EFA "option for using AWS EFA transport" OFF)
 option(USE_UB "option for using UB protocol transport" OFF)
+option(USE_OBMM "option for using OBMM shared-memory transport" OFF)
+
+if (USE_OBMM)
+  add_compile_definitions(USE_OBMM)
+  message(STATUS "OBMM shared-memory transport is enabled")
+endif()
 
 if (USE_UB)
   add_compile_definitions(USE_UB)
