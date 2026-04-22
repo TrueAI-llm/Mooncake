@@ -130,3 +130,7 @@ if(USE_UB)
   message(STATUS "Enabled USE_UB protocol support")
   target_link_libraries(transfer_engine PUBLIC ub_transport)
 endif()
+
+if(USE_OBMM)
+  target_link_libraries(transfer_engine PUBLIC obmm)
+endif()

@@ -67,3 +67,8 @@ if (USE_EFA)
   target_sources(transport PUBLIC $<TARGET_OBJECTS:efa_transport>)
   target_link_libraries(transport PRIVATE fabric)
 endif()
+
+if (USE_OBMM)
+  add_subdirectory(obmm_transport)
+  target_sources(transport PUBLIC $<TARGET_OBJECTS:obmm_transport>)
+endif()
