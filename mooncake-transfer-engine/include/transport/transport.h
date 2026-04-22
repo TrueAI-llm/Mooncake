@@ -160,6 +160,9 @@ class Transport {
             struct {
                 uint64_t dest_addr;
             } ubshmem;
+            struct {
+                void *dest_addr;
+            } obmm;
         };
 
        public:
