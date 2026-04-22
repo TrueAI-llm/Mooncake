@@ -72,13 +72,14 @@ private:
         void* mapped_addr;
         size_t mapped_length;
         uint64_t mem_id;
+        uint64_t original_addr;
     };
 
     std::mutex export_mutex_;
     std::unordered_map<void*, ExportedSegment> exported_segments_;
 
     std::mutex import_mutex_;
-    std::unordered_map<SegmentID, ImportedMapping> imported_mappings_;
+    std::unordered_map<SegmentID, std::vector<ImportedMapping>> imported_segments_;
 
     std::atomic<bool> running_{false};
     std::vector<std::thread> workers_;

@@ -19,14 +19,16 @@ ObmmTransport::ObmmTransport() = default;
 ObmmTransport::~ObmmTransport() {
     stopWorkers();
 
-    for (auto& [sid, mapping] : imported_mappings_) {
-        if (mapping.mapped_addr && mapping.mapped_addr != MAP_FAILED)
-            munmap(mapping.mapped_addr, mapping.mapped_length);
-        if (mapping.fd >= 0) close(mapping.fd);
-        if (mapping.mem_id != OBMM_INVALID_MEMID)
-            obmm_unimport(mapping.mem_id, 0);
+    for (auto& [sid, mappings] : imported_segments_) {
+        for (auto& mapping : mappings) {
+            if (mapping.mapped_addr && mapping.mapped_addr != MAP_FAILED)
+                munmap(mapping.mapped_addr, mapping.mapped_length);
+            if (mapping.fd >= 0) close(mapping.fd);
+            if (mapping.mem_id != OBMM_INVALID_MEMID)
+                obmm_unimport(mapping.mem_id, 0);
+        }
     }
-    imported_mappings_.clear();
+    imported_segments_.clear();
 
     for (auto& [addr, seg] : exported_segments_) {
         if (seg.mem_id != OBMM_INVALID_MEMID)
@@ -266,7 +268,7 @@ int ObmmTransport::unregisterLocalMemoryBatch(
 Status ObmmTransport::ensureImported(SegmentID target_id) {
     {
         std::lock_guard<std::mutex> lock(import_mutex_);
-        if (imported_mappings_.count(target_id)) return Status::OK();
+        if (imported_segments_.count(target_id)) return Status::OK();
     }
 
     auto& meta_ref = meta();
@@ -276,52 +278,72 @@ Status ObmmTransport::ensureImported(SegmentID target_id) {
     if (segment_desc->buffers.empty())
         return Status::InvalidArgument("no buffers in segment");
 
-    auto& buffer_desc = segment_desc->buffers[0];
-    if (buffer_desc.tseg.empty())
-        return Status::InvalidArgument("no tseg in buffer desc");
+    std::vector<ImportedMapping> new_mappings;
 
-    struct obmm_mem_desc desc = decodeMemDesc(buffer_desc.tseg[0]);
+    for (const auto& buffer_desc : segment_desc->buffers) {
+        if (buffer_desc.tseg.empty()) continue;
 
-    mem_id mid = obmm_import(&desc, OBMM_IMPORT_FLAG_ALLOW_MMAP, 0, nullptr);
-    if (mid == OBMM_INVALID_MEMID) {
-        LOG(ERROR) << "obmm_import failed, errno=" << errno;
-        return Status::Memory("obmm_import failed");
-    }
+        struct obmm_mem_desc desc = decodeMemDesc(buffer_desc.tseg[0]);
 
-    char shmdev_path[64];
-    snprintf(shmdev_path, sizeof(shmdev_path), "/dev/obmm_shmdev%" PRIu64, mid);
-    int fd = open(shmdev_path, O_RDWR | O_SYNC);
-    if (fd < 0) {
-        LOG(ERROR) << "open importer shmdev failed: " << shmdev_path;
-        obmm_unimport(mid, 0);
-        return Status::Memory("open shmdev failed");
-    }
+        mem_id mid = obmm_import(&desc, OBMM_IMPORT_FLAG_ALLOW_MMAP, 0, nullptr);
+        if (mid == OBMM_INVALID_MEMID) {
+            LOG(ERROR) << "obmm_import failed, errno=" << errno;
+            for (auto& m : new_mappings) {
+                munmap(m.mapped_addr, m.mapped_length);
+                close(m.fd);
+                obmm_unimport(m.mem_id, 0);
+            }
+            return Status::Memory("obmm_import failed");
+        }
 
-    void* mapped = mmap(nullptr, desc.length, PROT_READ | PROT_WRITE,
-                        MAP_SHARED, fd, 0);
-    if (mapped == MAP_FAILED) {
-        LOG(ERROR) << "mmap importer shmdev failed, length=" << desc.length;
-        close(fd);
-        obmm_unimport(mid, 0);
-        return Status::Memory("mmap failed");
-    }
+        char shmdev_path[64];
+        snprintf(shmdev_path, sizeof(shmdev_path), "/dev/obmm_shmdev%" PRIu64, mid);
+        int fd = open(shmdev_path, O_RDWR | O_SYNC);
+        if (fd < 0) {
+            LOG(ERROR) << "open importer shmdev failed: " << shmdev_path;
+            obmm_unimport(mid, 0);
+            for (auto& m : new_mappings) {
+                munmap(m.mapped_addr, m.mapped_length);
+                close(m.fd);
+                obmm_unimport(m.mem_id, 0);
+            }
+            return Status::Memory("open shmdev failed");
+        }
 
-    {
-        std::lock_guard<std::mutex> lock(import_mutex_);
-        // Re-check: another thread may have imported this segment while
-        // we were doing obmm_import() + mmap() without the lock held.
-        if (imported_mappings_.count(target_id)) {
-            munmap(mapped, desc.length);
+        void* mapped = mmap(nullptr, desc.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            LOG(ERROR) << "mmap importer shmdev failed, length=" << desc.length;
             close(fd);
             obmm_unimport(mid, 0);
-            return Status::OK();
+            for (auto& m : new_mappings) {
+                munmap(m.mapped_addr, m.mapped_length);
+                close(m.fd);
+                obmm_unimport(m.mem_id, 0);
+            }
+            return Status::Memory("mmap failed");
         }
+
         ImportedMapping mapping;
         mapping.fd = fd;
         mapping.mapped_addr = mapped;
         mapping.mapped_length = desc.length;
         mapping.mem_id = mid;
-        imported_mappings_[target_id] = std::move(mapping);
+        mapping.original_addr = buffer_desc.addr;
+        new_mappings.push_back(mapping);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(import_mutex_);
+        if (imported_segments_.count(target_id)) {
+            // Already imported by another thread
+            for (auto& m : new_mappings) {
+                munmap(m.mapped_addr, m.mapped_length);
+                close(m.fd);
+                obmm_unimport(m.mem_id, 0);
+            }
+            return Status::OK();
+        }
+        imported_segments_[target_id] = std::move(new_mappings);
     }
 
     return Status::OK();
@@ -332,9 +354,16 @@ void* ObmmTransport::getRemoteAddr(SegmentID target_id, uint64_t offset) {
     if (!s.ok()) return nullptr;
 
     std::lock_guard<std::mutex> lock(import_mutex_);
-    auto it = imported_mappings_.find(target_id);
-    if (it == imported_mappings_.end()) return nullptr;
-    return static_cast<char*>(it->second.mapped_addr) + offset;
+    auto it = imported_segments_.find(target_id);
+    if (it == imported_segments_.end()) return nullptr;
+    
+    for (auto& mapping : it->second) {
+        if (offset >= mapping.original_addr && offset < mapping.original_addr + mapping.mapped_length) {
+            uint64_t relative_offset = offset - mapping.original_addr;
+            return static_cast<char*>(mapping.mapped_addr) + relative_offset;
+        }
+    }
+    return nullptr;
 }
 
 Status ObmmTransport::submitTransfer(
@@ -372,17 +401,28 @@ Status ObmmTransport::submitTransferTask(
         Status s = ensureImported(request.target_id);
         if (!s.ok()) return s;
 
-        // Copy mapped_addr by value under lock to avoid dangling pointer
-        // after lock release. Imported mappings are never removed outside
-        // the destructor (which stops workers first), so this value stays
-        // valid for the slice's lifetime.
-        void* base_addr = nullptr;
+        void* mapped_addr = nullptr;
+        uint64_t original_addr = 0;
         {
             std::lock_guard<std::mutex> lock(import_mutex_);
-            auto it = imported_mappings_.find(request.target_id);
-            if (it == imported_mappings_.end())
+            auto it = imported_segments_.find(request.target_id);
+            if (it == imported_segments_.end())
                 return Status::InvalidArgument("mapping not found after import");
-            base_addr = it->second.mapped_addr;
+            
+            for (auto& mapping : it->second) {
+                if (request.target_offset >= mapping.original_addr && 
+                    request.target_offset + request.length <= mapping.original_addr + mapping.mapped_length) {
+                    mapped_addr = mapping.mapped_addr;
+                    original_addr = mapping.original_addr;
+                    break;
+                }
+            }
+        }
+
+        if (!mapped_addr) {
+            LOG(ERROR) << "Target offset out of bounds for ObmmTransport";
+            task->failed_slice_count += (request.length / kBlockSize) + 1;
+            continue;
         }
 
         size_t remaining = request.length;
@@ -400,8 +440,8 @@ Status ObmmTransport::submitTransferTask(
             slice->dest_rkeys.clear();
             slice->peer_nic_path.clear();
 
-            slice->obmm.dest_addr = static_cast<char*>(base_addr) +
-                                    request.target_offset + offset;
+            slice->obmm.dest_addr = static_cast<char*>(mapped_addr) +
+                                    (request.target_offset - original_addr) + offset;
 
             task->slice_list.push_back(slice);
             __sync_fetch_and_add(&task->slice_count, 1);
