@@ -50,7 +50,7 @@ int ObmmTransport::install(std::string& local_server_name,
     int rc = Transport::install(local_server_name, meta, topo);
     if (rc) return rc;
 
-    rc = allocateLocalSegmentID();
+    rc = allocateLocalSegmentID(topo);
     if (rc) return rc;
 
     rc = startHandshakeDaemon(local_server_name_);
@@ -68,16 +68,31 @@ int ObmmTransport::install(std::string& local_server_name,
     return 0;
 }
 
-int ObmmTransport::allocateLocalSegmentID() {
-    return metadata_->allocateSegmentID(local_server_name_, getName());
+int ObmmTransport::allocateLocalSegmentID(std::shared_ptr<Topology> topo) {
+    auto desc = metadata_->getSegmentDesc(local_server_name_);
+    if (!desc) desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = local_server_name_;
+#ifdef ENABLE_MULTI_PROTOCOL
+    if (!desc->protocol.empty()) desc->protocol += ",";
+    desc->protocol += "obmm";
+#else
+    desc->protocol = "obmm";
+#endif
+    if (topo) {
+        desc->topology = *(topo.get());
+    }
+    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_, std::move(desc));
+    return 0;
 }
 
 int ObmmTransport::startHandshakeDaemon(std::string& local_server_name) {
     return metadata_->startHandshakeDaemon(
-        nullptr, [this](const std::vector<TransferMetadata::NotifyDesc>& entries) {
-            // OBMM doesn't need to process daemon notifications in a specific way yet
+        [](const TransferMetadata::HandShakeDesc& peer_desc,
+           TransferMetadata::HandShakeDesc& local_desc) {
+            // OBMM doesn't need to process daemon handshake in a specific way yet
             return 0;
-        });
+        },
+        metadata_->localRpcMeta().rpc_port, metadata_->localRpcMeta().sockfd);
 }
 
 void ObmmTransport::workerLoop() {
@@ -389,7 +404,7 @@ Status ObmmTransport::submitTransferTask(
                                     request.target_offset + offset;
 
             task->slice_list.push_back(slice);
-            task->slice_count++;
+            __sync_fetch_and_add(&task->slice_count, 1);
 
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
