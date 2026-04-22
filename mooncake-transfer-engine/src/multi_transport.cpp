@@ -59,6 +59,9 @@
 #ifdef USE_UB
 #include "transport/kunpeng_transport/ub_transport.h"
 #endif
+#ifdef USE_OBMM
+#include "transport/obmm_transport/obmm_transport.h"
+#endif
 
 #include <cassert>
 
@@ -278,6 +281,11 @@ Transport* MultiTransport::installTransport(const std::string& proto,
 #ifdef USE_UB
     else if (std::string(proto) == "ub") {
         transport = new UbTransport();
+    }
+#endif
+#ifdef USE_OBMM
+    else if (std::string(proto) == "obmm") {
+        transport = new ObmmTransport();
     }
 #endif
 #ifdef USE_BAREX
