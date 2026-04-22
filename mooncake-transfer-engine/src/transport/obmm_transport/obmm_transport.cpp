@@ -276,7 +276,7 @@ Status ObmmTransport::ensureImported(SegmentID target_id) {
     mem_id mid = obmm_import(&desc, OBMM_IMPORT_FLAG_ALLOW_MMAP, 0, nullptr);
     if (mid == OBMM_INVALID_MEMID) {
         LOG(ERROR) << "obmm_import failed, errno=" << errno;
-        return Status::IOError("obmm_import failed");
+        return Status::Memory("obmm_import failed");
     }
 
     char shmdev_path[64];
@@ -285,7 +285,7 @@ Status ObmmTransport::ensureImported(SegmentID target_id) {
     if (fd < 0) {
         LOG(ERROR) << "open importer shmdev failed: " << shmdev_path;
         obmm_unimport(mid, 0);
-        return Status::IOError("open shmdev failed");
+        return Status::Memory("open shmdev failed");
     }
 
     void* mapped = mmap(nullptr, desc.length, PROT_READ | PROT_WRITE,
@@ -294,7 +294,7 @@ Status ObmmTransport::ensureImported(SegmentID target_id) {
         LOG(ERROR) << "mmap importer shmdev failed, length=" << desc.length;
         close(fd);
         obmm_unimport(mid, 0);
-        return Status::IOError("mmap failed");
+        return Status::Memory("mmap failed");
     }
 
     {
