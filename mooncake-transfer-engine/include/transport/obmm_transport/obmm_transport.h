@@ -91,6 +91,8 @@ private:
     struct obmm_mem_desc decodeMemDesc(const std::string& encoded);
     Status ensureImported(SegmentID target_id);
     void stopWorkers();
+    int allocateLocalSegmentID();
+    int startHandshakeDaemon(std::string& local_server_name);
 };
 
 }  // namespace mooncake

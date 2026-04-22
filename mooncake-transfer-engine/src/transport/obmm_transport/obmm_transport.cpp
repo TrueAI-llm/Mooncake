@@ -4,7 +4,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cassert>
 #include <cstring>
+#include <inttypes.h>
 #include <json/json.h>
 #include <sstream>
 
@@ -27,9 +29,6 @@ ObmmTransport::~ObmmTransport() {
     imported_mappings_.clear();
 
     for (auto& [addr, seg] : exported_segments_) {
-        if (seg.local_ptr && seg.local_ptr != MAP_FAILED)
-            munmap(seg.local_ptr, seg.length);
-        if (seg.fd >= 0) close(seg.fd);
         if (seg.mem_id != OBMM_INVALID_MEMID)
             obmm_unexport(seg.mem_id, 0);
     }
@@ -51,6 +50,14 @@ int ObmmTransport::install(std::string& local_server_name,
     int rc = Transport::install(local_server_name, meta, topo);
     if (rc) return rc;
 
+    rc = allocateLocalSegmentID();
+    if (rc) return rc;
+
+    rc = startHandshakeDaemon(local_server_name_);
+    if (rc) return rc;
+
+    meta->updateLocalSegmentDesc();
+
     running_.store(true);
     unsigned int num_workers = std::thread::hardware_concurrency();
     if (num_workers == 0) num_workers = 4;
@@ -59,6 +66,18 @@ int ObmmTransport::install(std::string& local_server_name,
     }
 
     return 0;
+}
+
+int ObmmTransport::allocateLocalSegmentID() {
+    return metadata_->allocateSegmentID(local_server_name_, getName());
+}
+
+int ObmmTransport::startHandshakeDaemon(std::string& local_server_name) {
+    return metadata_->startHandshakeDaemon(
+        nullptr, [this](const std::vector<TransferMetadata::NotifyDesc>& entries) {
+            // OBMM doesn't need to process daemon notifications in a specific way yet
+            return 0;
+        });
 }
 
 void ObmmTransport::workerLoop() {
@@ -76,6 +95,10 @@ void ObmmTransport::workerLoop() {
 
         if (!slice) continue;
 
+        // OBMM memcpy to non-cacheable mmap'd remote memory.
+        // Hardware link errors manifest as SIGSEGV/SIGBUS and cannot be
+        // caught here — the process will terminate. This is an inherent
+        // limitation of shared-memory transports vs. network-based ones.
         if (slice->opcode == TransferRequest::WRITE) {
             memcpy(slice->obmm.dest_addr, slice->source_addr, slice->length);
         } else {
@@ -88,7 +111,7 @@ void ObmmTransport::workerLoop() {
 std::string ObmmTransport::encodeMemDesc(const struct obmm_mem_desc& desc) {
     Json::Value root;
     char addr_buf[32];
-    snprintf(addr_buf, sizeof(addr_buf), "0x%lx", desc.addr);
+    snprintf(addr_buf, sizeof(addr_buf), "0x%" PRIx64, desc.addr);
     root["addr"] = addr_buf;
     root["length"] = static_cast<Json::UInt64>(desc.length);
     root["tokenid"] = desc.tokenid;
@@ -146,57 +169,30 @@ int ObmmTransport::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
                                         bool update_metadata) {
-    (void)addr;
-    (void)remote_accessible;
-
-    int numa_node = 0;
-    auto colon_pos = location.find(':');
-    if (colon_pos != std::string::npos) {
-        numa_node = std::stoi(location.substr(colon_pos + 1));
-    }
-
-    size_t numa_lengths[OBMM_MAX_LOCAL_NUMA_NODES] = {0};
-    if (numa_node >= 0 && numa_node < (int)OBMM_MAX_LOCAL_NUMA_NODES) {
-        numa_lengths[numa_node] = length;
-    } else {
-        numa_lengths[0] = length;
+    if (!addr) {
+        LOG(ERROR) << "addr cannot be nullptr for obmm_export_useraddr";
+        return -1;
     }
 
     struct obmm_mem_desc desc = {};
-    mem_id mid = obmm_export(numa_lengths, OBMM_EXPORT_FLAG_ALLOW_MMAP, &desc);
+    mem_id mid = obmm_export_useraddr(0, addr, length, 0, &desc);
     if (mid == OBMM_INVALID_MEMID) {
-        LOG(ERROR) << "obmm_export failed, errno=" << errno;
+        LOG(ERROR) << "obmm_export_useraddr failed, errno=" << errno;
         return -1;
     }
 
-    char shmdev_path[64];
-    snprintf(shmdev_path, sizeof(shmdev_path), "/dev/obmm_shmdev%lu", mid);
-    int fd = open(shmdev_path, O_RDWR | O_SYNC);
-    if (fd < 0) {
-        LOG(ERROR) << "open shmdev failed: " << shmdev_path;
-        obmm_unexport(mid, 0);
-        return -1;
-    }
-
-    void* local_ptr = mmap(nullptr, length, PROT_READ | PROT_WRITE,
-                           MAP_SHARED, fd, 0);
-    if (local_ptr == MAP_FAILED) {
-        LOG(ERROR) << "mmap exporter shmdev failed, length=" << length;
-        close(fd);
-        obmm_unexport(mid, 0);
-        return -1;
-    }
+    // obmm_mem_desc has a flexible array member priv[].
+    // We never use vendor-private data (priv_len must be 0).
+    assert(desc.priv_len == 0);
 
     BufferDesc buffer_desc;
     buffer_desc.name = local_server_name_;
-    buffer_desc.addr = reinterpret_cast<uint64_t>(local_ptr);
+    buffer_desc.addr = reinterpret_cast<uint64_t>(addr);
     buffer_desc.length = length;
     buffer_desc.tseg.push_back(encodeMemDesc(desc));
 
     int rc = meta()->addLocalMemoryBuffer(buffer_desc, update_metadata);
     if (rc) {
-        munmap(local_ptr, length);
-        close(fd);
         obmm_unexport(mid, 0);
         return rc;
     }
@@ -204,12 +200,12 @@ int ObmmTransport::registerLocalMemory(void* addr, size_t length,
     {
         std::lock_guard<std::mutex> lock(export_mutex_);
         ExportedSegment seg;
-        seg.local_ptr = local_ptr;
+        seg.local_ptr = addr;
         seg.length = length;
         seg.mem_id = mid;
-        seg.fd = fd;
+        seg.fd = -1;
         seg.desc = desc;
-        exported_segments_[local_ptr] = std::move(seg);
+        exported_segments_[addr] = std::move(seg);
     }
 
     return 0;
@@ -228,8 +224,6 @@ int ObmmTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
         exported_segments_.erase(it);
     }
 
-    munmap(seg.local_ptr, seg.length);
-    close(seg.fd);
     obmm_unexport(seg.mem_id, 0);
     return meta()->removeLocalMemoryBuffer(addr, update_metadata);
 }
@@ -280,7 +274,7 @@ Status ObmmTransport::ensureImported(SegmentID target_id) {
     }
 
     char shmdev_path[64];
-    snprintf(shmdev_path, sizeof(shmdev_path), "/dev/obmm_shmdev%lu", mid);
+    snprintf(shmdev_path, sizeof(shmdev_path), "/dev/obmm_shmdev%" PRIu64, mid);
     int fd = open(shmdev_path, O_RDWR | O_SYNC);
     if (fd < 0) {
         LOG(ERROR) << "open importer shmdev failed: " << shmdev_path;
@@ -299,6 +293,14 @@ Status ObmmTransport::ensureImported(SegmentID target_id) {
 
     {
         std::lock_guard<std::mutex> lock(import_mutex_);
+        // Re-check: another thread may have imported this segment while
+        // we were doing obmm_import() + mmap() without the lock held.
+        if (imported_mappings_.count(target_id)) {
+            munmap(mapped, desc.length);
+            close(fd);
+            obmm_unimport(mid, 0);
+            return Status::OK();
+        }
         ImportedMapping mapping;
         mapping.fd = fd;
         mapping.mapped_addr = mapped;
@@ -355,13 +357,17 @@ Status ObmmTransport::submitTransferTask(
         Status s = ensureImported(request.target_id);
         if (!s.ok()) return s;
 
-        ImportedMapping* mapping = nullptr;
+        // Copy mapped_addr by value under lock to avoid dangling pointer
+        // after lock release. Imported mappings are never removed outside
+        // the destructor (which stops workers first), so this value stays
+        // valid for the slice's lifetime.
+        void* base_addr = nullptr;
         {
             std::lock_guard<std::mutex> lock(import_mutex_);
             auto it = imported_mappings_.find(request.target_id);
             if (it == imported_mappings_.end())
                 return Status::InvalidArgument("mapping not found after import");
-            mapping = &it->second;
+            base_addr = it->second.mapped_addr;
         }
 
         size_t remaining = request.length;
@@ -379,9 +385,8 @@ Status ObmmTransport::submitTransferTask(
             slice->dest_rkeys.clear();
             slice->peer_nic_path.clear();
 
-            void* dest = static_cast<char*>(mapping->mapped_addr) +
-                         request.target_offset + offset;
-            slice->obmm.dest_addr = dest;
+            slice->obmm.dest_addr = static_cast<char*>(base_addr) +
+                                    request.target_offset + offset;
 
             task->slice_list.push_back(slice);
             task->slice_count++;

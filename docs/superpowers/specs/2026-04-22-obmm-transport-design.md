@@ -64,10 +64,10 @@ protected:
 
 private:
     struct ExportedSegment {
-        void* local_ptr;        // mmap result on exporter's own shmdev
+        void* local_ptr;        // user-provided memory pointer
         size_t length;
         uint64_t mem_id;
-        int fd;                 // shmdev fd
+        int fd;                 // unused for exported memory
         struct obmm_mem_desc desc;
     };
 
@@ -103,7 +103,7 @@ private:
 
 1. **Non-cacheable mappings (`O_SYNC`)**: Avoids the need for `obmm_set_ownership()` calls. Simpler implementation. The mmap'd VA is directly accessible by both CPU and devices without cache coherency concerns.
 
-2. **OBMM allocates memory**: `obmm_export()` is called with size per-NUMA node (not address). OBMM's kernel module allocates the memory. The exporter then mmaps its own shmdev to obtain a local pointer. **Note**: `registerLocalMemory()` must be called with `addr = nullptr`; the transport ignores the `addr` parameter and uses the mmap'd address from OBMM instead.
+2. **OBMM exports user memory**: `obmm_export_useraddr()` is called with an already-allocated memory pointer. The exporter application allocates memory (e.g. via `mmap` or `posix_memalign`) and passes it to `registerLocalMemory()`. The transport uses this pointer directly and exposes it to OBMM, avoiding the need for the transport to create its own internal mappings.
 
 3. **Zero-copy by default**: The mmap'd virtual address is the key output of OBMM. Once mapped, both CPU (via load/store) and devices (via DMA to the VA) can access remote memory directly without any memcpy. The `getRemoteAddr()` API exposes this capability.
 
@@ -131,19 +131,13 @@ This is a minimal change to the shared header -- adds one field to the union wit
 ### Target Side (Exporter) -- Registration
 
 ```
-registerLocalMemory(nullptr, length, "cpu:0", ...)
-  1. Parse location to determine target NUMA node index
-  2. Zero-initialize a per-NUMA size array:
-       size_t numa_lengths[OBMM_MAX_LOCAL_NUMA_NODES] = {0};
-       numa_lengths[numa_node] = length;
-     OBMM_MAX_LOCAL_NUMA_NODES is defined in libobmm.h as 16.
-  3. obmm_export(numa_lengths, OBMM_EXPORT_FLAG_ALLOW_MMAP, &desc)
-     -> OBMM kernel allocates memory, returns mem_id + mem_desc (UBA, tokenid, EIDs)
-  4. fd = open("/dev/obmm_shmdev{mem_id}", O_RDWR | O_SYNC)
-  5. local_ptr = mmap(NULL, length, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)
-  6. Create BufferDesc: addr=local_ptr, length=length, tseg=[encodeMemDesc(desc)]
-  7. metadata_->addLocalMemoryBuffer(buffer_desc)
-  8. exported_segments_[local_ptr] = {local_ptr, length, mem_id, fd, desc}
+registerLocalMemory(addr, length, ...)
+  1. Ensure addr != nullptr
+  2. obmm_export_useraddr(0, addr, length, 0, &desc)
+     -> OBMM kernel pins the memory, returns mem_id + mem_desc (UBA, tokenid, EIDs)
+  3. Create BufferDesc: addr=addr, length=length, tseg=[encodeMemDesc(desc)]
+  4. metadata_->addLocalMemoryBuffer(buffer_desc)
+  5. exported_segments_[addr] = {addr, length, mem_id, -1, desc}
      (stored under export_mutex_ for thread safety)
 ```
 
@@ -239,11 +233,9 @@ getTransferStatus(batch_id, task_id, status):
 ```
 unregisterLocalMemory(addr):
   1. Under export_mutex_: find ExportedSegment where local_ptr == addr
-  2. munmap(local_ptr, length)
-  3. close(fd)
-  4. obmm_unexport(mem_id, 0)
-  5. metadata_->removeLocalMemoryBuffer(addr)
-  6. Erase from exported_segments_
+  2. obmm_unexport(mem_id, 0)
+  3. metadata_->removeLocalMemoryBuffer(addr)
+  4. Erase from exported_segments_
 
 ~ObmmTransport():
   1. Stop worker threads:
@@ -255,8 +247,6 @@ unregisterLocalMemory(addr):
      close(fd)
      obmm_unimport(mem_id, 0)
   3. For each ExportedSegment:
-     munmap(local_ptr, length)
-     close(fd)
      obmm_unexport(mem_id, 0)
 ```
 
@@ -315,7 +305,7 @@ Dependencies:
 
 ## Error Handling
 
-- `obmm_export()` failure: Return error from `registerLocalMemory()`, log the ioctl errno.
+- `obmm_export_useraddr()` failure: Return error from `registerLocalMemory()`, log the ioctl errno.
 - `obmm_import()` failure: Return error from `ensureImported()`, propagate to `submitTransferTask()`.
 - `mmap()` failure: Return error, fall back is not applicable (no alternative path).
 - `memcpy()` failure: Caught via signal handler or explicit check; call `markFailed()` on the slice.
